@@ -49,6 +49,16 @@ class T(unittest.TestCase):
         self.assertEqual(len(rows), len({r["accession"] for r in rows}))
         self.assertEqual(len(rows), 3)
 
+    def test_filer_is_who_filed_not_the_company(self):
+        from unittest import mock
+        from sec_13d_13g_stakes import scanner
+        idx = "---\n" + "".join(f"SCHEDULE 13D     {n:<62}{c:<12}20260923    edgar/data/{c}/0000921895-26-002628.txt\n"
+                               for n, c in (("URSB Bancorp, Inc.", "1234567"), ("SEIDMAN LAWRENCE B", "1026081")))
+        for row in scanner.parse_index(idx)[0]:      # whichever row the dedupe keeps
+            got = scanner.parse_filing(mock.Mock(get=lambda url: FIX_13D), row, {})
+            self.assertEqual(got["filerName"], "SEIDMAN LAWRENCE B")
+            self.assertNotIn("headerFilerCik", got)
+
     def test_13d(self):
         d = parse_xml(FIX_13D)
         self.assertEqual((d["schedule"], d["issuerName"], d["cusip"], d["eventDate"]), ("13D", "URSB Bancorp, Inc.", "90323M102", "2026-09-18"))

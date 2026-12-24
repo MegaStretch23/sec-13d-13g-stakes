@@ -68,6 +68,37 @@ class Client:
                 raise
 
 
+def _json_index_as_form_idx(raw: bytes) -> str:
+    """EDGAR stopped publishing daily-index/form.<ymd>.idx after 2026-12-04; index.<ymd>.json carries the same rows.
+    Render it in the form.idx fixed-width layout so parse_index stays the one parser."""
+    out = ["Form Type   Company Name                                                  CIK         Date Filed  File Name", "-" * 140]
+    rows = json.loads(raw.decode("utf-8", "replace"))
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        form = str(r.get("formType") or "").strip(); name = " ".join(str(r.get("companyName") or "").split())[:60] or "-"
+        cik = str(r.get("cik") or "").strip(); ymd = str(r.get("dateFiled") or "").replace("-", "").strip(); fn = str(r.get("fileName") or "").strip()
+        if form and cik.isdigit() and len(ymd) == 8 and ymd.isdigit() and fn:
+            out.append(f"{form.ljust(max(12, len(form) + 2))}{name.ljust(62)}{cik.ljust(12)}{ymd.ljust(12)}{fn}")
+    return "\n".join(out) + "\n"
+
+
+def _daily_index_text(fetch, url: str) -> str:
+    """form.<ymd>.idx text, else the same layout from index.<ymd>.json; neither = HTTPError 403/404 (weekend / holiday)."""
+    try:
+        return fetch(url).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        json_url = re.sub(r"/form\.(\d{8})\.idx$", r"/index.\1.json", url)
+        if e.code not in (403, 404) or json_url == url:
+            raise
+        try:
+            return _json_index_as_form_idx(fetch(json_url))
+        except urllib.error.HTTPError as e2:
+            if e2.code in (403, 404):
+                raise e from None
+            raise
+
+
 def quarter_for(d: dt.date) -> int:
     return (d.month - 1) // 3 + 1
 
@@ -101,13 +132,35 @@ def parse_index(text: str, include_amendments: bool = True, schedules=None):
                     "filer_name": name.strip(), "accession": acc.group(1),
                     "filed_date": f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}",
                     "xml_url": f"{EDGAR_BASE}/Archives/edgar/data/{int(cik)}/{acc.group(1).replace('-', '')}/primary_doc.xml"})
+    # EDGAR lists one filing once per party, so a row's name is only "a party". Every row carries all of them.
+    parties: dict = {}
+    for r in out:
+        parties.setdefault(r["accession"], {})[r["filer_cik"]] = r["filer_name"]
+    for r in out:
+        r["parties"] = parties[r["accession"]]
     return out, legacy
+
+
+def _norm(s) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def pick_filer_name(parties: dict, header_cik, issuer_cik, issuer_name, accession: str, person_names=()) -> str:
+    """Name of the party that filed: never the subject company while another party exists, then the XML header's filer,
+    the accession's CIK prefix, a reporting person's name, else the lowest CIK."""
+    others = {c: n for c, n in parties.items() if c != issuer_cik and _norm(n) != _norm(issuer_name)}
+    pool = others or parties
+    for c in (header_cik, accession[:10]):
+        if c in pool:
+            return pool[c]
+    persons = {_norm(n) for n in person_names}
+    return pool[next((c for c in sorted(pool) if _norm(pool[c]) in persons), min(pool))]
 
 
 def fetch_daily(client: Client, d: dt.date, include_amendments=True, schedules=None):
     url = DAILY_INDEX_FMT.format(year=d.year, q=quarter_for(d), ymd=d.strftime("%Y%m%d"))
     try:
-        text = client.get(url).decode("utf-8", "replace")
+        text = _daily_index_text(client.get, url)
     except urllib.error.HTTPError as e:
         if e.code in (403, 404):      # weekend / holiday: EDGAR publishes no index
             return [], 0
@@ -196,6 +249,8 @@ def parse_xml(data: bytes) -> dict:
     pct = [p["percentOfClass"] for p in persons if p["percentOfClass"] is not None]
     sh = [p["aggregateShares"] for p in persons if p["aggregateShares"] is not None]
     icik = _t(root, "issuerCIK") or _t(root, "issuerCik") or ""
+    header = next((c for e in _find_all(root, "filerCredentials") for c in e if _local(c.tag) == "cik"), None)
+    header_cik = (header.text or "").strip() if header is not None else ""
     return {"schedule": sched, "submissionType": sub or None, "issuerName": _t(root, "issuerName"),
             "issuerCik": icik.zfill(10) if icik else None, "cusip": _t(root, "issuerCusipNumber"),
             "securityClass": _t(root, "securitiesClassTitle"),
@@ -203,7 +258,7 @@ def parse_xml(data: bytes) -> dict:
             "reportingPersons": persons, "personCount": len(persons),
             "maxPercentOfClass": max(pct) if pct else None, "maxAggregateShares": max(sh) if sh else None,
             "purposeOfTransaction": purpose[:2000] if purpose else None, "purposeFlags": purpose_flags(purpose),
-            "sourceOfFunds": funds[:600] if funds else None}
+            "sourceOfFunds": funds[:600] if funds else None, "headerFilerCik": header_cik.zfill(10) if header_cik else None}
 
 
 def load_tickers(client: Client) -> dict:
@@ -218,9 +273,11 @@ def parse_filing(client: Client, f: dict, tickers: dict) -> dict:
     x = parse_xml(client.get(f["xml_url"]))
     sched = x["schedule"] or f["schedule"]
     folder = f["xml_url"].rsplit("/", 1)[0] + "/"
+    filer_name = pick_filer_name(f.get("parties") or {f["filer_cik"]: f["filer_name"]}, x.pop("headerFilerCik"), x["issuerCik"],
+                                 x["issuerName"], f["accession"], [p["name"] for p in x["reportingPersons"]])
     rec = {"form": f["form"], "schedule": sched, "isAmendment": f["isAmendment"],
            "isActivist": sched == "13D" and not f["isAmendment"],   # a NEW 13D: crossed 5% with intent
-           "accession": f["accession"], "filedDate": f["filed_date"], "filerName": f["filer_name"],
+           "accession": f["accession"], "filedDate": f["filed_date"], "filerName": filer_name,
            **{k: v for k, v in x.items() if k not in ("schedule", "submissionType")},
            "tickers": tickers.get(x["issuerCik"] or "", []),
            "primaryDocUrl": f["xml_url"], "filingIndexUrl": f"{folder}{f['accession']}-index.htm"}
